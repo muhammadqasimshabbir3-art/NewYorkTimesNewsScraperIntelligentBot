@@ -1,0 +1,120 @@
+image: python:3.10
+
+definitions:
+  caches:
+    uv-cache: ~/.cache/uv
+    pip-cache: ~/.cache/pip
+  steps:
+    - step: &install-dependencies
+        name: Install dependencies with UV
+        caches:
+          - uv-cache
+          - pip-cache
+        script:
+          - pip install --upgrade pip
+          - pip install uv
+          - uv pip install --system -r requirements.txt
+          - uv pip install --system -r requirements-dev.txt
+    - step: &lint
+        name: Run linting and formatting checks
+        script:
+          - echo "Running Black..."
+          - black --check --line-length=100 . || (echo "Black check failed. Run 'make format' to fix." && exit 1)
+          - echo "Running Ruff..."
+          - ruff check . || (echo "Ruff check failed. Run 'make format' to fix." && exit 1)
+          - echo "Running MyPy..."
+          - mypy . --ignore-missing-imports || echo "MyPy warnings found (non-blocking)"
+    - step: &pre-commit
+        name: Run pre-commit hooks
+        script:
+          - pre-commit run --all-files || (echo "Pre-commit checks failed" && exit 1)
+    - step: &test
+        name: Run tests
+        script:
+          - pytest --cov=libraries --cov=Workflow --cov=tasks --cov=models --cov=services --cov-report=term-missing --cov-report=xml --cov-report=html -v
+        artifacts:
+          - coverage.xml
+          - htmlcov/**
+    - step: &build
+        name: Build and validate
+        script:
+          - echo "Validating Python syntax..."
+          - python -m py_compile tasks.py
+          - python -c "import sys; sys.path.insert(0, '.'); from tasks import task; print('✅ Import successful')"
+          - echo "✅ Build validation complete"
+    - step: &dump-git-info
+        name: Dump git info to JSON file
+        image: python:3.10
+        script:
+          - |
+            if [ -f "commit_info.json" ]; then
+              echo "commit_info.json already exists"
+            else
+              python -c "
+              import json
+              import os
+              import subprocess
+              repo_name = os.getenv('BITBUCKET_REPO_SLUG', 'unknown')
+              branch = os.getenv('BITBUCKET_BRANCH', 'unknown')
+              commit = os.getenv('BITBUCKET_COMMIT', 'unknown')
+              commit_info = {
+                  'repository_name': repo_name,
+                  'branch': branch,
+                  'commit': commit,
+                  'commit_message': subprocess.check_output(['git', 'log', '-1', '--pretty=%B']).decode().strip(),
+                  'author_display_name': subprocess.check_output(['git', 'log', '-1', '--pretty=%an']).decode().strip(),
+                  'commit_datetime': subprocess.check_output(['git', 'log', '-1', '--pretty=%ai']).decode().strip()
+              }
+              with open('commit_info.json', 'w') as f:
+                  json.dump(commit_info, f)
+              "
+            fi
+        artifacts:
+          - commit_info.json
+    - step: &deploy
+        name: Deploy to workspace on Robocloud
+        image: python:3.10
+        script:
+          - |
+            if [ -n "$ROBOCORP_API_KEY" ] && [ -n "$ROBOCLOUD_CREDENTIALS" ]; then
+              echo "Deploying to Robocorp..."
+              # Add deployment logic here
+              echo "Deployment completed"
+            else
+              echo "Robocorp credentials not configured, skipping deployment"
+            fi
+
+pipelines:
+  default:
+    - step: *install-dependencies
+    - step: *lint
+    - step: *pre-commit
+    - step: *test
+    - step: *build
+
+  branches:
+    main:
+      - step: *install-dependencies
+      - step: *lint
+      - step: *pre-commit
+      - step: *test
+      - step: *build
+      - step: *dump-git-info
+      - step:
+          <<: *deploy
+          deployment: Dev
+
+  pull-requests:
+    '**':
+      - step: *install-dependencies
+      - step: *lint
+      - step: *pre-commit
+      - step: *test
+
+  custom:
+    full-test:
+      - step: *install-dependencies
+      - step: *lint
+      - step: *pre-commit
+      - step: *test
+      - step: *build
